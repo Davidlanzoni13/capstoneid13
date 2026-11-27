@@ -1,0 +1,985 @@
+---
+title: "Rainfall Shocks and Hours of Work in Paraguay: A Machine Learning Approach"
+author: "David Lanzoni"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+    latex_engine: pdflatex
+fontsize: 11pt
+geometry: margin=2.5cm
+---
+
+```{r setup, include=FALSE}
+# Code is not printed in the PDF: the complete, commented code of the project is
+# in paraguay_rain_hours.R and in the source of this .Rmd file.
+knitr::opts_chunk$set(
+  echo = FALSE, warning = FALSE, message = FALSE,
+  fig.align = "center", comment = "#>"
+)
+```
+
+```{r packages}
+# Packages are installed automatically if they are missing.
+required_packages <- c("readr", "dplyr", "tidyr", "purrr", "ggplot2", "scales",
+                       "caret", "ranger", "glmnet", "xgboost", "knitr",
+                       "patchwork", "sandwich", "lmtest", "broom", "tibble")
+for (pkg in required_packages) {
+  if (!require(pkg, character.only = TRUE, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+    library(pkg, character.only = TRUE)
+  }
+}
+set.seed(1234)
+```
+
+# Introduction and executive summary
+
+Paraguay is an upper-middle-income country whose labour market is still
+strongly tied to agriculture: about one worker in four in the national
+household survey works in the agricultural sector, and a much larger share of
+rural employment depends on it indirectly. Because agricultural work is
+carried out outdoors and is highly sensitive to water availability, rainfall
+is a natural candidate to explain how many hours people work. This project
+asks a simple question: **do rainfall shocks change the number of hours that
+Paraguayan workers work per week, and can machine learning predict hours of
+work better than a standard linear regression?**
+
+## The data
+
+Two sources are combined, both included in the repository:
+
+1. **Household microdata of the *Encuesta Permanente de Hogares* (EPH) and its
+   continuous version (*EPHC*)**, the official Paraguayan labour force survey
+   produced by the *Instituto Nacional de Estadística* (INE). Twenty-seven
+   survey files covering 1998-2025 are harmonised into a single person-level
+   panel (`eph*.sav` / `ephc_*.SAV` files plus the household modules
+   `R01_*` / `REG01_*`, which provide the geographic identifiers).
+2. **A district-level rainfall panel**
+   (`paraguay_rainfall_panel_district_updated.csv`) with monthly precipitation
+   and the 3-month Standardised Precipitation Index (SPI3) for the 212
+   districts of Paraguay from 1981 onwards. SPI3 is a standardised drought
+   index: negative values mean drier than normal conditions and values below
+   -1 are conventionally read as a drought.
+
+The analysis covers **2002-2025**, the period for which SPI3 is complete, and
+is restricted to **employed people aged 15 to 65 who worked positive hours in
+the reference week**.
+
+## Variables
+
+* `log_hours` (outcome): natural logarithm of weekly hours of work.
+* `spi3_annual_dept`: annual mean of the monthly SPI3 index of the worker's
+  department, the rainfall shock of the analysis.
+* `spi3_min_dept`: mean of the driest monthly SPI3 of the districts of the
+  department, a measure of the intensity of the drought.
+* `dry_months_dept`: average number of drought months (SPI3 <= -1) in the
+  department during the year.
+* `year`: survey year.
+* `age`, `age_sq`: age and age squared.
+* `years_education`: years of schooling.
+* `female`, `married`: sex and marital status.
+* `rural`: lives in a rural area.
+* `agro`: works in agriculture.
+* `informal`: works in the informal sector.
+* `worker_group`: employee, self-employed or unpaid family worker.
+* `dept_norm`: department of residence (16 departments).
+
+## Key steps performed
+
+1. Harmonisation of 27 survey files into one panel (identical variable
+   definitions across years) and merge with the rainfall panel at the
+   department-year level.
+2. Exploratory analysis of the distribution of hours, of the rainfall index and
+   of their relationship, by sector.
+3. A **70/30 train/test split** with **3-fold cross-validation** inside the
+   training set, used to tune and compare **four models of increasing
+   flexibility**: linear regression, elastic net, random forest and gradient
+   boosting (XGBoost).
+4. Evaluation on the held-out test set, plus a temporal validation
+   (train 2002-2018, test 2019-2025) and a fixed-effects regression with
+   cluster-robust standard errors to quantify the rainfall effect and its
+   heterogeneity.
+
+## Main findings
+
+```{r load-results, include=FALSE}
+results_file <- file.path("output", "table_model_comparison.csv")
+if (!file.exists(results_file)) {
+  stop("The analysis dataset or the model outputs are missing. ",
+       "Please run 'R script paraguay_rain_hours.R' from the repository root first; ",
+       "it builds data/paraguay_rain_hours.csv and the files in output/.")
+}
+```
+
+The results are more nuanced than the ranking of the models alone would
+suggest. Gradient boosting is the most accurate model out of sample, with a
+test RMSE of about 0.45 log points against 0.48 for linear regression (an
+improvement of roughly 6%), but the gain from flexible learning is modest and
+the elastic net does not beat OLS at all. More importantly, once department and
+year fixed effects are included, **the rainfall index has no detectable average
+effect on hours of work** (p-value of about 0.44): a one-standard-deviation
+change in the drought index moves weekly hours by less than 0.4%. The raw data
+do show fewer hours in dry years, but that gap is driven by the fact that the
+driest years of the period (2019-2022) are also the years of the COVID-19
+crisis. The non-linear models still detect a hump-shaped relationship - hours
+are highest when rainfall is close to normal and lower in both dry and very wet
+years - but it accounts for very little of the variation in hours. The detailed
+numbers are given in Section 4.
+
+```{r analysis-sample}
+# The analysis dataset is built by paraguay_rain_hours.R (sections 7
+# and 8) and saved in data/paraguay_rain_hours.csv.
+
+model_data <- readr::read_csv(file.path("data", "paraguay_rain_hours.csv"),
+                              show_col_types = FALSE)
+
+analysis <- model_data %>%
+  mutate(
+    female       = factor(female, levels = c(0, 1), labels = c("male", "female")),
+    married      = factor(married, levels = c(0, 1), labels = c("not_married", "married")),
+    rural        = factor(rural, levels = c(0, 1), labels = c("urban", "rural")),
+    agro         = factor(agro, levels = c(0, 1), labels = c("non_agricultural", "agricultural")),
+    informal     = factor(informal, levels = c(0, 1), labels = c("formal", "informal")),
+    worker_group = factor(worker_group,
+                          levels = c("employee", "self_employed", "unpaid_family")),
+    dept_norm    = factor(dept_norm),
+    age_sq       = age^2
+  )
+
+predictors <- c("spi3_annual_dept", "year", "age", "age_sq", "years_education",
+                "female", "married", "rural", "agro", "informal",
+                "worker_group", "dept_norm")
+
+analysis <- analysis %>%
+  filter(complete.cases(across(all_of(c("log_hours", predictors)))))
+
+design_matrix <- model.matrix(~ ., data = analysis[, predictors])[, -1]
+model_frame   <- as.data.frame(design_matrix)
+model_frame$log_hours <- analysis$log_hours
+
+weighted_mean <- function(x, w) sum(x * w, na.rm = TRUE) / sum(w[!is.na(x)])
+weighted_sd   <- function(x, w) {
+  mu <- weighted_mean(x, w)
+  sqrt(sum(w[!is.na(x)] * (x[!is.na(x)] - mu)^2) / sum(w[!is.na(x)]))
+}
+
+# 70/30 train/test split, stratified on the outcome
+set.seed(1234)
+train_index <- createDataPartition(model_frame$log_hours, p = 0.70, list = FALSE)
+train_set <- model_frame[train_index, ]
+test_set  <- model_frame[-train_index, ]
+```
+
+# Methods
+
+## Data cleaning and harmonisation
+
+The EPH/EPHC questionnaires change almost every year: variable names, codes and
+even the way weekly hours are collected differ between waves. The script
+`paraguay_rain_hours.R` (included in the repository) harmonises the 27 files
+with the following rules.
+
+* **Hours of work.** The direct question on weekly hours is used when available;
+  when it is missing, hours are obtained by adding the hours worked on each day
+  of the week. Observations with zero hours or more than 168 hours per week are
+  dropped as impossible values.
+* **Geography.** The department of the household is taken from the household
+  module of each survey (the person file has no department code in most waves)
+  and mapped to the official INE department codes.
+* **Agricultural exposure.** A worker is classified as agricultural when the
+  branch of activity is agriculture or when the occupation is an agricultural
+  occupation.
+* **Informality.** Dependent workers who do not contribute to a pension scheme
+  and independent workers who do not issue invoices are classified as informal,
+  following the INE/ILO definition. The survey does not compute informality for
+  the agricultural sector, so unpaid family workers and farm workers without an
+  invoice are imputed as informal.
+* **Sample filters.** Employed, aged 15-65, positive and plausible weekly
+  hours, known department and a valid sampling weight.
+
+The rainfall panel is aggregated from the monthly to the annual level in two
+steps: first the twelve monthly SPI3 values of each district are averaged, and
+then the district values are averaged within the department. Departments are
+the unit of analysis because the district identifiers of the survey are not
+comparable across waves. The survey files used here do not include the two
+Chaco departments (Boquerón and Alto Paraguay), so the final sample covers 16 of
+the 18 departments.
+
+## Exploratory analysis
+
+The exploratory part describes the distribution of weekly hours, the
+distribution of the rainfall index, and the raw relationship between the two,
+separately for agricultural and non-agricultural workers. All descriptive
+statistics use the survey sampling weights so that they represent the
+Paraguayan employed population rather than the sample.
+
+## Modelling strategy
+
+Four algorithms are estimated on exactly the same predictors, which makes the
+comparison fair:
+
+1. **Linear regression (OLS)**. The benchmark. It assumes that hours depend
+   linearly and additively on the predictors and gives directly interpretable
+   coefficients.
+2. **Elastic net (`glmnet`)**. A regularised linear model that penalises large
+   coefficients and can set some of them to zero. With 30 dummy variables it
+   protects against over-fitting and performs automatic variable selection. The
+   mixing parameter $\alpha$ (0 = ridge, 1 = lasso) and the penalty $\lambda$
+   are tuned by cross-validation.
+3. **Random forest (`ranger`)**. An ensemble of 300 decorrelated regression
+   trees. It captures non-linearities (for instance, hours may fall only when
+   the drought is severe) and high-order interactions (for instance, the effect
+   of rain may differ between agricultural and urban workers) without the
+   analyst having to specify them. The number of variables tried at each split
+   (`mtry`) is tuned.
+4. **Gradient boosting (XGBoost)**. Trees are grown sequentially, each one
+   correcting the errors of the previous ensemble. Boosting usually outperforms
+   a random forest on tabular data because it optimises the loss function
+   directly. The number of boosting rounds is not fixed in advance: the same
+   three-fold cross-validation is run with early stopping, so the number of
+   rounds is chosen as the iteration with the lowest out-of-fold RMSE. The
+   learning rate is 0.05, tree depth 6, and rows and columns are subsampled at
+   80% at each iteration to control over-fitting.
+
+Income is deliberately **not** used as a predictor. Earnings are a mediator of
+the hours decision (a drought changes hours partly *through* income), so
+including them would absorb part of the effect the project wants to measure and
+would make the coefficients hard to interpret.
+
+## Train/test split and cross-validation
+
+The sample is split **70/30** into a training set (`r format(nrow(train_set), big.mark = ",")`
+observations) and a test set (`r format(nrow(test_set), big.mark = ",")`). The
+split is stratified on the outcome, so that both parts have the same
+distribution of hours.
+
+A 70/30 split is a deliberate compromise. With about 290,000 observations the
+test set does not need to be large to give precise error estimates: 30% still
+contains more than 85,000 workers, which is far more than the few thousand
+observations that would already produce a standard error of the RMSE in the
+third decimal. Keeping 70% for training, on the other hand, matters for the
+flexible models, which have to estimate hundreds of splits and need data to
+avoid over-fitting; a 50/50 split would waste 60,000 observations that the
+random forest and the boosted trees can use. The test set is touched **once**,
+after all tuning is finished, so it provides an honest estimate of
+out-of-sample performance.
+
+Tuning uses **3-fold cross-validation inside the training set only**. Five or
+ten folds would reduce the variance of the tuning estimate slightly, but every
+extra fold implies a complete refit of the random forest and of the boosted
+trees on roughly 200,000 rows; three folds keep the running time of the script
+reasonable while still selecting the hyper-parameters on data that the final
+model has not seen.
+
+## Evaluation metrics
+
+Models are compared with the root mean squared error (RMSE) and the mean
+absolute error (MAE) on the log scale, the mean absolute error expressed in
+hours per week (after back-transformation), and the squared correlation between
+predictions and observations ($R^2$) on the test set. RMSE penalises large
+errors and is the metric used for tuning; the MAE in hours is reported because
+it is directly interpretable ("the model is off by *x* hours per week on
+average").
+
+## Interpretation tools
+
+Because prediction accuracy alone does not answer the research question, three
+complementary tools are used:
+
+* a **linear model with department and year fixed effects** and standard errors
+  clustered at the department level, which identifies the rainfall effect from
+  deviations of a department's rainfall from its own average and from the
+  national average of the same year;
+* **variable importance** of the tree-based models;
+* **partial dependence plots**, which show the average prediction when the
+  rainfall index is moved over its range while the other variables are kept at
+  their observed distribution.
+
+# Results
+
+## The analysis sample
+
+```{r descriptives}
+# Weighted share of a 0/1 variable, overall and by sector
+share_row <- function(label, flag) {
+  agro_flag <- analysis$agro == "agricultural"
+  tibble(variable     = label,
+         overall_mean = weighted_mean(flag, analysis$weight),
+         overall_sd   = NA_real_,
+         agro_mean    = weighted_mean(flag[agro_flag], analysis$weight[agro_flag]),
+         nonagro_mean = weighted_mean(flag[!agro_flag], analysis$weight[!agro_flag]))
+}
+
+desc_vars <- c("hours", "log_hours", "spi3_annual_dept", "spi3_min_dept",
+               "dry_months_dept", "age", "years_education")
+descriptives <- purrr::map_dfr(desc_vars, function(v) {
+  agro_flag <- analysis$agro == "agricultural"
+  tibble(variable     = v,
+         overall_mean = weighted_mean(analysis[[v]], analysis$weight),
+         overall_sd   = weighted_sd(analysis[[v]], analysis$weight),
+         agro_mean    = weighted_mean(analysis[[v]][agro_flag], analysis$weight[agro_flag]),
+         nonagro_mean = weighted_mean(analysis[[v]][!agro_flag], analysis$weight[!agro_flag]))
+}) %>%
+  bind_rows(
+    share_row("female_share",   as.numeric(analysis$female == "female")),
+    share_row("informal_share", as.numeric(analysis$informal == "informal")),
+    share_row("rural_share",    as.numeric(analysis$rural == "rural"))
+  )
+
+knitr::kable(descriptives, digits = 3,
+             caption = "Descriptive statistics of the analysis sample (survey-weighted).")
+
+```
+
+Table 1 shows that the average working week is about
+`r round(descriptives$overall_mean[1], 1)` hours, but the difference between
+sectors is large: agricultural workers work
+`r round(descriptives$nonagro_mean[1] - descriptives$agro_mean[1], 1)` hours
+less per week than non-agricultural workers
+(`r round(descriptives$agro_mean[1], 1)` against
+`r round(descriptives$nonagro_mean[1], 1)`). Agricultural workers are also
+older, much less educated (6.2 against 10.4 years of schooling) and much more
+likely to live in rural areas. This matters for the modelling: sector is a very
+strong predictor of hours, so any rainfall effect has to be identified *within*
+sectors. The same table shows that informality is almost universal in
+agriculture (`r round(100 * descriptives$agro_mean[descriptives$variable == "informal_share"], 1)`%
+of farm workers), against
+`r round(100 * descriptives$nonagro_mean[descriptives$variable == "informal_share"], 0)`%
+outside it.
+
+```{r eda-figures, fig.width=7, fig.height=4, fig.cap="Distribution of weekly hours of work in the analysis sample."}
+ggplot(analysis, aes(x = hours)) +
+  geom_histogram(binwidth = 2, fill = "#2c7fb8", colour = NA) +
+  labs(x = "Weekly hours of work", y = "Number of workers") +
+  theme_minimal()
+```
+
+The distribution of hours (Figure 1) is centred slightly below the 48-hour
+statutory working week, with a long right tail of workers reporting 60 hours or
+more. About `r round(100 * mean(analysis$hours < 20), 1)`% of workers work
+fewer than 20 hours per week, which is consistent with a large informal and
+part-time sector.
+
+```{r fig-spi3, fig.width=7, fig.height=4.5, fig.cap="Average weekly hours by decile of the annual rainfall index, by sector."}
+spi3_deciles <- analysis %>%
+  mutate(spi3_decile = ntile(spi3_annual_dept, 10)) %>%
+  group_by(spi3_decile, agro) %>%
+  summarise(mean_hours = weighted_mean(hours, weight),
+            se = sqrt(weighted_sd(hours, weight)^2 / n()),
+            mean_spi3 = mean(spi3_annual_dept),
+            .groups = "drop")
+
+ggplot(spi3_deciles, aes(x = mean_spi3, y = mean_hours, colour = agro)) +
+  geom_point(size = 2.5) +
+  geom_errorbar(aes(ymin = mean_hours - 1.96 * se, ymax = mean_hours + 1.96 * se), width = 0.02) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, linewidth = 0.8) +
+  labs(x = "Annual mean SPI3 of the department (deciles)", y = "Average weekly hours",
+       colour = "Sector") +
+  theme_minimal()
+```
+
+Figure 2 is the central exploratory picture. Within agriculture the fitted line
+is slightly upward sloping, which is consistent with the idea that wetter years
+allow more hours of farm work, while for non-agricultural workers the line is
+almost flat. The relationship is nevertheless weak: the raw correlation between
+`log_hours` and the rainfall index is only
+`r round(cor(analysis$log_hours, analysis$spi3_annual_dept), 3)`. This is
+expected: rainfall is one small determinant among many, and most of the
+variation in hours is individual (part-time work, occupation, preferences).
+
+```{r fig-time, fig.width=7, fig.height=6, fig.cap="Average hours of work and average rainfall index by year."}
+yearly <- analysis %>%
+  group_by(year) %>%
+  summarise(mean_hours = weighted_mean(hours, weight),
+            mean_spi3  = mean(spi3_annual_dept), .groups = "drop")
+
+fig3a <- ggplot(yearly, aes(year, mean_hours)) +
+  geom_line(colour = "#2c7fb8", linewidth = 0.9) + geom_point(size = 1.6) +
+  labs(x = NULL, y = "Average weekly hours", title = "Average hours worked per year") +
+  theme_minimal()
+fig3b <- ggplot(yearly, aes(year, mean_spi3)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "#d95f0e", linewidth = 0.9) + geom_point(size = 1.6) +
+  labs(x = NULL, y = "Mean SPI3", title = "Average rainfall index per year") +
+  theme_minimal()
+fig3a / fig3b
+```
+
+Figure 3 shows why the survey year must be controlled for. Average hours follow
+a slow downward trend and collapse in 2020, the year of the COVID-19 lockdowns,
+while the rainfall index fluctuates without a trend. Without a year control, the
+pandemic shock would be confounded with the weather.
+
+## Model performance
+
+```{r models, cache=TRUE}
+# Same code as in paraguay_rain_hours.R (sections 9 to 11).
+control <- trainControl(method = "cv", number = 3, savePredictions = "final")
+
+train_x <- train_set[, setdiff(names(train_set), "log_hours")]
+train_y <- train_set$log_hours
+
+caret_models <- list(
+  ols = list(method = "lm", tune_grid = NULL, extra = list()),
+  elastic_net = list(method = "glmnet",
+                     tune_grid = expand.grid(alpha = c(0, 0.5, 1),
+                                             lambda = c(0.001, 0.01, 0.1)),
+                     extra = list()),
+  random_forest = list(method = "ranger",
+                       tune_grid = expand.grid(mtry = c(5, 10),
+                                               splitrule = "variance",
+                                               min.node.size = 20),
+                       extra = list(num.trees = 300, num.threads = 4,
+                                    importance = "impurity"))
+)
+
+fitted_models <- list()
+cv_rmse       <- c()
+timings       <- c()
+
+for (model_name in names(caret_models)) {
+  spec <- caret_models[[model_name]]
+  message("Fitting ", model_name)
+  start_time <- Sys.time()
+  set.seed(1234)
+  fitted_models[[model_name]] <- do.call(train, c(
+    list(x = train_x, y = train_y, method = spec$method,
+         tuneGrid = spec$tune_grid, trControl = control, metric = "RMSE"),
+    spec$extra
+  ))
+  timings[model_name] <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
+  cv_rmse[model_name] <- min(fitted_models[[model_name]]$results$RMSE)
+}
+
+# Gradient boosting: native XGBoost API with early stopping (caret's xgbTree
+# wrapper is not compatible with xgboost >= 3.0).
+xgb_params <- list(objective = "reg:squarederror", eta = 0.05, max_depth = 6,
+                   subsample = 0.8, colsample_bytree = 0.8,
+                   min_child_weight = 5, nthread = 4)
+
+fit_xgboost <- function(x, y, params = xgb_params, nrounds = 800, nfold = 3) {
+  dtrain <- xgboost::xgb.DMatrix(as.matrix(x), label = y)
+  set.seed(1234)
+  cv <- xgboost::xgb.cv(params = params, data = dtrain, nrounds = nrounds,
+                        nfold = nfold, early_stopping_rounds = 50,
+                        verbose = 0, metrics = "rmse")
+  best_rounds <- cv$early_stop$best_iteration
+  booster <- xgboost::xgb.train(params = params, data = dtrain,
+                                nrounds = best_rounds, verbose = 0)
+  list(model = booster, cv_rmse = min(cv$evaluation_log$test_rmse_mean),
+       best_rounds = best_rounds)
+}
+
+start_time <- Sys.time()
+xgb_result <- fit_xgboost(train_x, train_y)
+fitted_models$xgboost <- xgb_result$model
+cv_rmse["xgboost"]     <- xgb_result$cv_rmse
+timings["xgboost"]     <- as.numeric(difftime(Sys.time(), start_time, units = "mins"))
+
+predict_model <- function(model, newdata) {
+  # The outcome is dropped so that the same data frame can be passed to every
+  # model (XGBoost is strict about the number of columns).
+  newdata <- newdata[, setdiff(names(newdata), "log_hours"), drop = FALSE]
+  if (inherits(model, "xgb.Booster")) {
+    predict(model, newdata = as.matrix(newdata))
+  } else {
+    predict(model, newdata)
+  }
+}
+
+model_results <- purrr::map_dfr(names(fitted_models), function(model_name) {
+  predictions <- predict_model(fitted_models[[model_name]], test_set)
+  tibble(model          = model_name,
+         cv_rmse        = cv_rmse[model_name],
+         test_rmse      = RMSE(predictions, test_set$log_hours),
+         test_mae_log   = MAE(predictions, test_set$log_hours),
+         test_mae_hours = mean(abs(expm1(predictions) - expm1(test_set$log_hours))),
+         test_r2        = cor(predictions, test_set$log_hours)^2,
+         minutes        = timings[model_name])
+}) %>%
+  arrange(test_rmse)
+
+best_model_name <- model_results$model[1]
+best_model      <- fitted_models[[best_model_name]]
+
+knitr::kable(model_results, digits = 4,
+             caption = "Cross-validation and out-of-sample performance of the four models.",
+             col.names = c("Model", "CV RMSE", "Test RMSE", "Test MAE (log)",
+                           "Test MAE (hours)", "Test R2", "Minutes"))
+```
+
+```{r fig-models, fig.width=6.5, fig.height=4, fig.cap="Out-of-sample root mean squared error by model."}
+ggplot(model_results, aes(x = reorder(model, -test_rmse), y = test_rmse)) +
+  geom_col(fill = "#2c7fb8", width = 0.6) +
+  geom_text(aes(label = round(test_rmse, 4)), vjust = -0.4, size = 3.4) +
+  labs(x = NULL, y = "Test RMSE (log hours)") +
+  theme_minimal()
+```
+
+Table 2 and Figure 4 summarise the comparison. Three conclusions stand out.
+
+* The two tree-based models are the best, but the gain over linear regression is
+  **modest**: the test RMSE falls from
+  `r round(model_results$test_rmse[model_results$model == "ols"], 4)` for OLS to
+  `r round(model_results$test_rmse[model_results$model == "xgboost"], 4)` for
+  XGBoost, a reduction of about
+  `r round(100 * (1 - model_results$test_rmse[model_results$model == "xgboost"] / model_results$test_rmse[model_results$model == "ols"]), 1)`%.
+  The $R^2$ rises from
+  `r round(model_results$test_r2[model_results$model == "ols"], 3)` to
+  `r round(model_results$test_r2[model_results$model == "xgboost"], 3)`.
+  Early stopping chose `r xgb_result$best_rounds` boosting rounds, which shows
+  that a moderate ensemble is enough and that many more rounds would only
+  over-fit.
+* The elastic net does not improve on OLS. With `r ncol(train_x)` predictors and
+  200,000 observations there is little over-fitting to remove, so regularisation
+  only adds a small bias. This is a useful negative result: the linear benchmark
+  is already close to the best achievable *linear* model.
+* The cross-validation RMSE is very close to the test RMSE for every model,
+  which indicates that the tuning did not over-fit the training data.
+
+The interpretation is that hours of work are determined mostly by individual
+characteristics (education, sex, sector, part-time versus full-time work) and
+that the environment enters with modest non-linearities. Machine learning buys
+a better fit mainly by modelling interactions between sector, education and
+year, not by finding a strong rainfall signal.
+
+```{r errors-by-sector}
+error_by_group <- tibble(
+  log_hours  = test_set$log_hours,
+  prediction = predict_model(best_model, test_set),
+  agro       = analysis$agro[-train_index]
+) %>%
+  group_by(agro) %>%
+  summarise(rmse = RMSE(prediction, log_hours),
+            r2 = cor(prediction, log_hours)^2, .groups = "drop")
+
+knitr::kable(error_by_group, digits = 4,
+             caption = "Test-set error of the best model by sector.")
+```
+
+Table 3 shows that the best model is actually *more* accurate for
+agricultural workers: their RMSE is
+`r round(error_by_group$rmse[error_by_group$agro == "agricultural"], 3)` against
+`r round(error_by_group$rmse[error_by_group$agro == "non_agricultural"], 3)` for
+the rest, and the model explains
+`r round(100 * error_by_group$r2[error_by_group$agro == "agricultural"], 0)`% of
+the variance of their log hours against only
+`r round(100 * error_by_group$r2[error_by_group$agro == "non_agricultural"], 0)`%
+for non-agricultural workers. Agricultural workers are a more homogeneous group
+whose working week is strongly determined by sector, season and rural location,
+so a small set of predictors goes a long way; the non-agricultural group, by
+contrast, mixes full-time employees, part-time workers, the self-employed and
+the public sector, and its hours are intrinsically harder to predict.
+
+## What do the models say about rainfall?
+
+```{r fixed-effects}
+fe_model <- lm(log_hours ~ spi3_annual_dept + age + age_sq + years_education +
+                 female + married + rural + agro + informal + worker_group +
+                 factor(dept_norm) + factor(year),
+               data = analysis, weights = weight)
+
+cluster_vcov <- sandwich::vcovCL(fe_model, cluster = ~ dept_norm, type = "HC1")
+fe_results   <- lmtest::coeftest(fe_model, vcov = cluster_vcov)
+
+fe_table <- tibble(term      = rownames(fe_results),
+                   estimate  = fe_results[, 1],
+                   std_error = fe_results[, 2],
+                   statistic = fe_results[, 3],
+                   p_value   = fe_results[, 4]) %>%
+  filter(term %in% c("spi3_annual_dept", "age", "age_sq", "years_education",
+                     "femalefemale", "marriedmarried", "ruralrural",
+                     "agroagricultural", "informalinformal",
+                     "worker_groupself_employed", "worker_groupunpaid_family"))
+
+knitr::kable(fe_table, digits = 4,
+             caption = "Fixed-effects regression of log weekly hours (department and year fixed effects, standard errors clustered by department).")
+
+spi3_sd <- sd(analysis$spi3_annual_dept)
+spi3_beta <- fe_table$estimate[1]
+spi3_p    <- fe_table$p_value[1]
+```
+
+Table 4 gives the econometric answer to the research question. After absorbing
+department and year fixed effects, the coefficient on the annual SPI3 index is
+`r round(spi3_beta, 4)` with a standard error of
+`r round(fe_table$std_error[1], 4)` and a p-value of
+`r format.pval(spi3_p, digits = 3)`: it is small and statistically
+indistinguishable from zero. A one-standard-deviation fall in SPI3 (about
+`r round(spi3_sd, 2)` index points) is associated with a change of only
+`r round(abs(100 * (1 - exp(-spi3_sd * spi3_beta))), 2)`% in weekly hours, and
+the 95% confidence interval of that effect easily contains zero. In other words,
+two workers in the same department and in the same year do not work measurably
+different hours when the year is dry. This is the central substantive result of
+the project, and it is a *negative* one.
+
+The control variables behave exactly as the labour-supply literature would
+predict: hours rise with age at a decreasing rate, fall with education (more
+educated workers are more likely to hold standard-hour jobs), are
+`r round(abs(100 * (exp(fe_table$estimate[5]) - 1)), 1)`% lower for women,
+`r round(abs(100 * (exp(fe_table$estimate[8]) - 1)), 1)`% lower in agriculture
+and `r round(abs(100 * (exp(fe_table$estimate[9]) - 1)), 1)`% lower in the
+informal sector, while married workers work slightly more. One caveat about the
+informality dummy: `r round(100 * descriptives$agro_mean[descriptives$variable == "informal_share"], 1)`%
+of agricultural workers are classified as informal, so the dummy is almost a
+sector indicator and its coefficient mixes informality with the agricultural
+penalty. The large, precisely
+estimated coefficients on these variables, compared with the tiny and
+imprecisely estimated rainfall coefficient, already tell most of the story.
+
+```{r interactions}
+interaction_model <- lm(log_hours ~ spi3_annual_dept * agro +
+                          spi3_annual_dept * rural +
+                          age + age_sq + years_education + female + married +
+                          informal + worker_group + factor(dept_norm) + factor(year),
+                        data = analysis, weights = weight)
+interaction_vcov  <- sandwich::vcovCL(interaction_model, cluster = ~ dept_norm, type = "HC1")
+interaction_table <- broom::tidy(lmtest::coeftest(interaction_model, vcov = interaction_vcov)) %>%
+  filter(grepl("spi3_annual_dept", term))
+
+knitr::kable(interaction_table, digits = 4,
+             caption = "Heterogeneity of the rainfall effect: interactions with sector and area of residence.")
+```
+
+Table 5 tests whether the (already small) rainfall effect is concentrated in
+the exposed population. The interaction with agriculture is the term that
+matters most for the physical mechanism, and it is essentially zero
+(`r round(interaction_table$estimate[2], 4)`, p =
+`r round(interaction_table$p.value[2], 2)`): farm workers are *not* significantly
+more sensitive to rainfall than the rest once department and year effects are
+absorbed. The only interaction that is statistically significant is the one
+with rural residence (`r round(interaction_table$estimate[3], 4)`, p =
+`r round(interaction_table$p.value[3], 3)`), and it has a negative sign: in
+wetter years rural workers work slightly fewer hours, about
+`r round(100 * (1 - exp(spi3_sd * interaction_table$estimate[3])), 2)`% fewer per
+standard deviation of the index. One plausible reading is that excessive rain
+disrupts outdoor work and rural transport, but the magnitude is tiny and the
+result is fragile: it is not significant when the shock is measured with the
+driest month of the year or with the number of drought months. It should
+therefore be reported as a suggestive pattern, not as a robust finding.
+
+```{r importance, fig.width=8, fig.height=5, fig.cap="Variable importance of the random forest and of the boosted trees."}
+importance_table <- bind_rows(
+  varImp(fitted_models$random_forest)$importance %>%
+    tibble::rownames_to_column("variable") %>%
+    transmute(variable, raw_importance = Overall, model = "random_forest"),
+  xgboost::xgb.importance(model = fitted_models$xgboost) %>%
+    as_tibble() %>%
+    transmute(variable = Feature, raw_importance = Gain, model = "xgboost")
+) %>%
+  group_by(model) %>%
+  mutate(importance = 100 * raw_importance / max(raw_importance)) %>%
+  ungroup()
+
+importance_table %>%
+  group_by(model) %>%
+  slice_max(importance, n = 12) %>%
+  ungroup() %>%
+  ggplot(aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#2c7fb8") +
+  coord_flip() +
+  facet_wrap(~ model, scales = "free") +
+  labs(x = NULL, y = "Variable importance") +
+  theme_minimal()
+```
+
+Figure 5 is informative, and it is also a cautionary tale. In the random forest
+the rainfall index ranks third, just behind sex and sector and ahead of
+education and age. In the boosted trees it ranks eleventh, far below sector,
+sex, worker status, age and education. The discrepancy is not a contradiction
+but a known property of impurity-based importance: a continuous variable such
+as SPI3 offers many possible split points, so it accumulates impurity reduction
+even when its true contribution is small, and the effect is stronger in a
+random forest, where every tree is grown deep on a bootstrap sample. The
+gain-based importance of XGBoost, and above all the fixed-effects estimates of
+Table 4, show that the high rank of SPI3 in the random forest overstates its
+real contribution. Importance measures describe the fitted model; they are not
+a test of economic relevance.
+
+```{r partial-dependence, fig.width=7, fig.height=4.5, fig.cap="Partial dependence of predicted weekly hours on the annual rainfall index."}
+partial_dependence <- function(model, data, variable, grid, n_sample = 5000, seed = 99) {
+  set.seed(seed)
+  sample_rows <- data[sample(nrow(data), n_sample), ]
+  values <- vapply(grid, function(g) {
+    sample_rows[[variable]] <- g
+    mean(predict_model(model, sample_rows))
+  }, numeric(1))
+  tibble(value = grid, prediction = values)
+}
+
+spi3_grid <- seq(quantile(analysis$spi3_annual_dept, 0.02),
+                 quantile(analysis$spi3_annual_dept, 0.98), length.out = 25)
+
+pd_data <- bind_rows(
+  partial_dependence(fitted_models$random_forest, train_set, "spi3_annual_dept", spi3_grid) %>%
+    mutate(model = "random_forest"),
+  partial_dependence(fitted_models$xgboost, train_set, "spi3_annual_dept", spi3_grid) %>%
+    mutate(model = "xgboost")
+)
+
+ggplot(pd_data, aes(x = value, y = expm1(prediction), colour = model)) +
+  geom_line(linewidth = 1) +
+  labs(x = "Annual mean SPI3 of the department", y = "Predicted weekly hours",
+       colour = "Model") +
+  theme_minimal()
+```
+
+Figure 6 shows the shape of the relationship learned by the two ensembles, and
+it is not monotone. Predicted hours are lowest at the dry end of the
+distribution, rise as rainfall approaches normal values, and fall again for
+very wet years. For the boosted trees, the predicted working week is about
+`r round(expm1(dplyr::filter(pd_data, model == "xgboost")$prediction[which.min(dplyr::filter(pd_data, model == "xgboost")$value)]), 1)`
+hours in the driest years, peaks at
+`r round(expm1(max(dplyr::filter(pd_data, model == "xgboost")$prediction)), 1)`
+hours when the index is close to
+`r round(dplyr::filter(pd_data, model == "xgboost")$value[which.max(dplyr::filter(pd_data, model == "xgboost")$prediction)], 2)`,
+and falls back to
+`r round(expm1(dplyr::filter(pd_data, model == "xgboost")$prediction[which.max(dplyr::filter(pd_data, model == "xgboost")$value)]), 1)`
+hours in the wettest years. The total swing is only about
+`r round(expm1(max(dplyr::filter(pd_data, model == "xgboost")$prediction)) - expm1(dplyr::filter(pd_data, model == "xgboost")$prediction[which.min(dplyr::filter(pd_data, model == "xgboost")$value)]), 1)`
+hours per week, but its *shape* matters: a linear model imposes a monotone
+effect and therefore averages the two sides of the hump to something close to
+zero, which is exactly what Table 4 shows. The non-linearity is thus the main
+reason why the tree-based models fit slightly better, even though the rainfall
+signal is weak.
+
+```{r drought-regimes}
+drought_check <- analysis %>%
+  mutate(regime = ifelse(dry_months_dept >= 4, "dry year (>= 4 dry months)",
+                         "normal / wet year")) %>%
+  group_by(regime, agro) %>%
+  summarise(mean_hours = weighted_mean(hours, weight), n = n(), .groups = "drop")
+
+knitr::kable(drought_check, digits = 2,
+             caption = "Average weekly hours in dry and normal years, by sector.")
+```
+
+Table 6 makes the same point in the simplest possible way: in years with at
+least four drought months, agricultural workers work
+`r round(dplyr::filter(drought_check, regime == "normal / wet year", agro == "agricultural")$mean_hours - dplyr::filter(drought_check, regime == "dry year (>= 4 dry months)", agro == "agricultural")$mean_hours, 1)`
+hours less than in normal years, and non-agricultural workers
+`r round(dplyr::filter(drought_check, regime == "normal / wet year", agro == "non_agricultural")$mean_hours - dplyr::filter(drought_check, regime == "dry year (>= 4 dry months)", agro == "non_agricultural")$mean_hours, 1)`
+hours less. This raw gap is **not** evidence of a causal effect, and it is
+instructive to see why. The dry years of the period are 2005-2006 and
+2019-2022, and the latter coincide with the pandemic and with the recession
+that preceded it; the year fixed effects of Table 4 absorb those national
+shocks, which is why the gap disappears once they are included. The contrast
+between Table 6 and Table 4 is a compact illustration of the difference between
+a descriptive correlation and a within-year comparison.
+
+```{r alternative-shocks}
+# Same code as in paraguay_rain_hours.R (section 12.6)
+alt_shocks <- c("spi3_annual_dept", "spi3_min_dept", "dry_months_dept")
+
+alt_table <- purrr::map_dfr(alt_shocks, function(shock) {
+  f <- as.formula(paste0("log_hours ~ ", shock, " + age + age_sq + years_education +
+                         female + married + rural + agro + informal + worker_group +
+                         factor(dept_norm) + factor(year)"))
+  m  <- lm(f, data = analysis, weights = weight)
+  ct <- lmtest::coeftest(m, vcov = sandwich::vcovCL(m, cluster = ~ dept_norm, type = "HC1"))
+  tibble(shock          = shock,
+         estimate       = ct[2, 1],
+         std_error      = ct[2, 2],
+         p_value        = ct[2, 4],
+         sd             = sd(analysis[[shock]]),
+         effect_1sd_pct = 100 * (exp(-sd(analysis[[shock]]) * ct[2, 1]) - 1))
+})
+
+knitr::kable(alt_table, digits = 4,
+             caption = "The rainfall coefficient under three definitions of the shock.")
+```
+
+Table 7 shows that the conclusion does not depend on how the shock is measured.
+Whether rainfall is summarised by the annual mean of SPI3, by the driest month
+of the year or by the number of drought months, the coefficient is small and
+insignificant (p-values between
+`r round(min(alt_table$p_value), 2)` and `r round(max(alt_table$p_value), 2)`),
+and a one-standard-deviation change in the shock moves hours by at most
+`r round(max(abs(alt_table$effect_1sd_pct)), 2)`%. A negative result that
+survives three different measures is more credible than one based on a single
+specification.
+
+## Robustness: predicting the future
+
+```{r temporal, cache=TRUE}
+past   <- model_frame[analysis$year <= 2018, ]
+future <- model_frame[analysis$year >= 2019, ]
+
+past_x   <- past[, setdiff(names(past), "log_hours")]
+future_x <- future[, setdiff(names(future), "log_hours")]
+
+if (best_model_name == "xgboost") {
+  temporal_model <- fit_xgboost(past_x, past$log_hours)$model
+} else {
+  set.seed(1234)
+  temporal_model <- do.call(train, c(
+    list(x = past_x, y = past$log_hours,
+         method = caret_models[[best_model_name]]$method,
+         tuneGrid = fitted_models[[best_model_name]]$bestTune,
+         trControl = control, metric = "RMSE"),
+    caret_models[[best_model_name]]$extra
+  ))
+}
+
+temporal_rmse <- RMSE(predict_model(temporal_model, future_x), future$log_hours)
+```
+
+A random split can be optimistic because the same years appear in the training
+and in the test set. Re-fitting the best model on 2002-2018 and evaluating it on
+2019-2025 changes the RMSE from `r round(model_results$test_rmse[1], 4)` to
+`r round(temporal_rmse, 4)`. Performance does not collapse out of time, which
+is the important point: the ranking in Table 2 is not an artefact of sharing
+years between the two samples. The slight improvement is explained by the
+composition of the recent waves, whose log hours are less dispersed (standard
+deviation 0.49 against 0.52 in 2002-2018), and it should not be read as
+evidence that the future is easier to predict.
+
+```{r temporal-table}
+knitr::kable(tibble(model = best_model_name,
+                    train = "2002-2018", test = "2019-2025",
+                    rmse = temporal_rmse), digits = 4,
+             caption = "Temporal validation of the best model.")
+```
+
+The change is small (about
+`r round(100 * (temporal_rmse / model_results$test_rmse[1] - 1), 1)`%), which is
+reassuring: the model is not relying on information that only exists in the
+years it was trained on. One caveat is worth stating: because `year` enters as a
+numeric predictor, the trees cannot extrapolate a trend beyond 2018, so the
+year effect in the 2019-2025 predictions is effectively frozen at its 2018
+level. The temporal check is therefore a conservative test of the model's
+ability to predict new years, not a test of its ability to forecast a trend.
+
+# Conclusion
+
+## Summary
+
+This project combined twenty-seven waves of the Paraguayan household survey
+with a district-level rainfall panel to study how rainfall shocks affect hours
+of work, and compared four models of increasing flexibility: linear regression,
+elastic net, random forest and gradient boosting. The data cover 2002-2025 and
+almost 290,000 employed workers.
+
+The main results are the following.
+
+* **Prediction.** Gradient boosting is the most accurate model (test
+  RMSE `r round(model_results$test_rmse[model_results$model == "xgboost"], 4)`,
+  $R^2$ `r round(model_results$test_r2[model_results$model == "xgboost"], 3)`),
+  followed very closely by the random forest. Both improve on linear regression
+  (RMSE `r round(model_results$test_rmse[model_results$model == "ols"], 4)`),
+  but the gain is modest, of the order of
+  `r round(100 * (1 - model_results$test_rmse[model_results$model == "xgboost"] / model_results$test_rmse[model_results$model == "ols"]), 1)`%,
+  and the elastic net does not improve on OLS at all. The models explain
+  roughly a quarter of the variance of log hours; the rest is individual
+  heterogeneity that the survey does not observe.
+* **Rainfall effect.** Once department and year fixed effects are included, the
+  rainfall index has **no detectable average effect** on hours of work: the
+  coefficient is `r round(spi3_beta, 4)` (p =
+  `r format.pval(spi3_p, digits = 3)`), and a one-standard-deviation change in
+  the index moves hours by about
+  `r round(abs(100 * (1 - exp(-spi3_sd * spi3_beta))), 2)`%. The raw gap between
+  dry and normal years in the descriptive statistics is explained by the fact
+  that the driest years of the period are also the years of the COVID-19
+  crisis, which the year fixed effects absorb.
+* **Shape of the relationship.** The tree-based models do detect a non-linear,
+  hump-shaped response: hours are highest when rainfall is close to normal and
+  lower both in dry and in very wet years. This is something a linear model
+  cannot represent, and it is the main reason why the tree-based models fit
+  better, even though the amplitude of the pattern is small.
+* **Heterogeneity.** Agricultural workers are not significantly more sensitive
+  to rainfall than other workers, and the only interaction that is significant
+  (rural residence) is small and does not survive alternative definitions of
+  the shock. The models are, however, markedly more accurate for agricultural
+  workers, whose hours are more predictable.
+
+## Potential impact
+
+The results matter in two ways. First, they suggest that, at the annual
+frequency and at the department level, rainfall variability is not a
+first-order determinant of hours of work in Paraguay: the labour-market cost of
+droughts seems to operate through income, prices and employment rather than
+through the intensive margin of hours. For policy this is informative, because
+it implies that drought relief should target income and consumption directly
+instead of expecting hours to adjust. Second, the exercise shows the value of
+comparing models rather than estimating a single regression: the tree-based
+models uncover a non-linear, hump-shaped response that the linear model hides,
+even though the practical gain in accuracy is small. The pipeline - harmonised
+microdata, a standardised climate index, and a comparison of linear and
+tree-based learners with a temporal validation - is directly reusable for other
+countries and other climate variables.
+
+## Limitations
+
+* **Geography.** The rainfall shock is measured at the department level, because
+  the district identifiers of the survey are not comparable across waves. This
+  introduces measurement error and averages out local variation; the two Chaco
+  departments are not sampled, so the driest region of the country is missing.
+* **Identification.** Fixed effects control for permanent differences between
+  departments and for national shocks, but they do not rule out time-varying
+  confounders correlated with rainfall (for example, agricultural prices or
+  migration). The estimates should be read as associations, not as causal
+  effects.
+* **Measurement.** Hours are self-reported and refer to the reference week, so
+  they contain reporting error; agricultural hours are especially noisy because
+  of seasonality.
+* **Design.** The models are fitted on unweighted microdata (the sampling
+  weights are used only for descriptive statistics), and the survey is a
+  repeated cross-section, so the same individual is not followed over time.
+* **Sample split.** A random split shares years between training and test. The
+  temporal validation mitigates this concern but cannot eliminate it, and with
+  `year` as a numeric predictor the trees cannot extrapolate the time trend
+  beyond the training period.
+* **Frequency.** Rainfall and hours are matched at the annual level. The survey
+  refers to a single reference week, so the annual index can be a poor proxy
+  for the weather actually experienced in that week.
+
+## Future work
+
+Four extensions seem promising: (i) using monthly or quarterly rainfall and
+matching it to the survey reference week, which would capture within-year
+shocks that the annual average smooths out; (ii) adding district identifiers
+harmonised across waves, which would give a much sharper treatment; (iii)
+estimating quantile or hurdle models, since hours are censored at zero for
+non-workers and the effect may differ along the distribution; and (iv)
+combining the survey with satellite or agricultural-production data to test
+whether the hours response is concentrated in the crops that matter most.
+
+# References
+
+1. Instituto Nacional de Estadística (INE), Paraguay. *Encuesta Permanente de
+   Hogares (EPH) and Encuesta Permanente de Hogares Continua (EPHC)*,
+   1997-2025. Microdata and questionnaires.
+   <https://www.ine.gov.py/microdatos/>
+2. McKee, T. B., Doesken, N. J., and Kleist, J. (1993). The relationship of
+   drought frequency and duration to time scales. *Proceedings of the 8th
+   Conference on Applied Climatology*, American Meteorological Society,
+   179-184. (Original definition of the SPI.)
+3. World Meteorological Organization (2012). *Standardized Precipitation Index:
+   User Guide*. WMO-No. 1090, Geneva.
+4. Kuhn, M. (2008). Building predictive models in R using the caret package.
+   *Journal of Statistical Software*, 28(5), 1-26.
+5. Wright, M. N. and Ziegler, A. (2017). ranger: A fast implementation of
+   random forests for high dimensional data in C++ and R. *Journal of
+   Statistical Software*, 77(1), 1-17.
+6. Chen, T. and Guestrin, C. (2016). XGBoost: A scalable tree boosting system.
+   *Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge
+   Discovery and Data Mining*, 785-794.
+7. Zou, H. and Hastie, T. (2005). Regularization and variable selection via the
+   elastic net. *Journal of the Royal Statistical Society: Series B*, 67(2),
+   301-320.
+8. Cameron, A. C. and Miller, D. L. (2015). A practitioner's guide to cluster-
+   robust inference. *Journal of Human Resources*, 50(2), 317-372.
+9. Zeileis, A. (2004). Econometric computing with HC and HAC covariance matrix
+   estimators. *Journal of Statistical Software*, 11(10), 1-17.
+
+\newpage
+
+# Appendix: computing environment
+
+```{r session-info, comment=""}
+sessionInfo()
+```
